@@ -1,36 +1,52 @@
 """Condition validation and hit assembly.
 
-A condition carries a term, a level name and a limit.  Validation is kept
-shallow on purpose: the caller is the search entry point, the segments are
-already typed there, and a deep check would duplicate the work.  What validation
-does guarantee is that a condition reaching :func:`run` carries a term, a level
-name and an integer limit.
+A condition carries a term, a level floor and a limit, and nothing else.  The
+search entry point is the only caller, so validation is the trust boundary:
+it checks every segment, rejects unknown level names and out-of-range limits,
+and refuses a condition carrying a key the pipeline does not understand.  A
+rejected condition never reaches :func:`run`.
 
-Assembly walks the payload list, keeps the records whose message holds the term,
-orders the result newest first and trims to the limit before the level floor is
-applied, so a floor never has to look at more entries than the caller asked for.
+Assembly reads the term's postings, which are already in result order
+(``(-ts, id)``), drops entries below the floor, and stops as soon as the limit
+is reached.  The level bucket is available for a floor query, but the ordered
+term postings make a second walk over the corpus unnecessary either way.
+
+Result lists are cached per (term, floor, limit).  The stored value is a tuple
+of hit dicts; every call hands the caller fresh dicts, so editing a returned
+list cannot change what a later call sees.
 """
 
 from __future__ import annotations
 
+import re
+
 from . import Meter
 
 TIERS = ('low', 'moderate', 'high', 'critical')
+LIMIT_MIN = 1
 LIMIT_MAX = 50
+SPEC_KEYS = frozenset(("term", "min_cvss", "limit"))
+
+_RANK = {name: position for position, name in enumerate(TIERS)}
+_TERM = re.compile(r"[a-z0-9]+\Z")
 
 
 def validate(spec):
     """Return ``(ok, reason)`` for a condition."""
     if not isinstance(spec, dict):
         return False, "bad_spec"
-    term = spec.get("term")
-    if not isinstance(term, str) or not term:
+    if set(spec) != SPEC_KEYS:
+        return False, "bad_spec"
+    term = spec["term"]
+    if not isinstance(term, str) or not _TERM.match(term):
         return False, "bad_term"
-    level = spec.get("min_cvss")
-    if not isinstance(level, str):
+    floor = spec["min_cvss"]
+    if not isinstance(floor, str) or floor not in _RANK:
         return False, "bad_level"
-    limit = spec.get("limit")
+    limit = spec["limit"]
     if isinstance(limit, bool) or not isinstance(limit, int):
+        return False, "bad_limit"
+    if not LIMIT_MIN <= limit <= LIMIT_MAX:
         return False, "bad_limit"
     return True, ""
 
@@ -50,16 +66,22 @@ def run(index, cache, spec, meter=None):
     term = spec["term"]
     limit = spec["limit"]
     floor = spec["min_cvss"]
-    key = "%s|%d" % (term, limit)
-    hits = cache.get(key)
-    if hits is None:
-        hits = []
-        tokens = index["tokens"]
-        for record in index["records"]:
-            meter.charge(1)
-            if term in tokens[record["id"]]:
-                hits.append(_hit(record))
-        cache.put(key, hits)
-    hits.sort(key=lambda item: (-item["ts"], item["id"]))
-    del hits[limit:]
-    return [item for item in hits if item["tier"] >= floor]
+    key = (term, floor, limit)
+    cached = cache.get(key)
+    if cached is not None:
+        return [dict(hit) for hit in cached]
+
+    records = index["records"]
+    ranks = index["ranks"]
+    floor_rank = _RANK[floor]
+    chosen = []
+    for position in index["postings"].get(term, ()):
+        if floor_rank and ranks[position] < floor_rank:
+            continue
+        chosen.append(position)
+        if len(chosen) >= limit:
+            break
+    hits = tuple(_hit(records[position]) for position in chosen)
+    meter.charge(len(hits) + 1)
+    cache.put(key, hits)
+    return [dict(hit) for hit in hits]

@@ -1,26 +1,35 @@
 """Inverted index over accepted records.
 
-The index keeps the record payloads next to the token postings so a lookup can
-materialise a hit without a second pass over the source.  Level floors are
-answered from per-rank buckets, which is why every record is filed under a
-numeric rank at build time.
+Token postings are ordered by the result order itself, ``(-ts, id)``, so a term
+lookup can read the head of its posting list and stop.  The level floor is
+answered from the rank table, so a floor query narrows the term's postings
+without walking the whole corpus.  The rank table is the four documented names
+in their documented order; an unknown name is never filed because intake
+rejects it.
 
-Serialisation writes the whole structure as JSON with one space of indentation:
-easy to inspect by hand, which matters while the field names are still moving.
+Each record is filed once, so build work is one unit per accepted record no
+matter how many words its message carries or how many structures are derived.
+The word list itself is not retained: the postings already answer every lookup,
+and keeping a second copy of the tokens is what made a large batch expensive.
+
+Serialisation keeps the payload compact: one tuple per record and nothing that
+moves between runs.  It carries no clock reading and no indentation, so a batch
+built twice serialises to identical bytes, and the derived tables are rebuilt
+from the records by :func:`deserialize`.
 """
 
 from __future__ import annotations
 
 import json
-import time
+import re
 
 from . import Meter
 
 TIERS = ('low', 'moderate', 'high', 'critical')
+_MAGIC = "VFX2"
 
-_RANK = {name: position for position, name in enumerate(TIERS) if name != "moderate"}
-
-_MAGIC = "VFX1"
+_RANK = {name: position for position, name in enumerate(TIERS)}
+_WORD = re.compile(r"[a-z0-9]+")
 
 
 def tier_rank(tier):
@@ -29,18 +38,24 @@ def tier_rank(tier):
 
 
 def _tokens(message):
-    return message.split()
+    """Terms a message contributes, lowercased and split the documented way."""
+    return _WORD.findall(message.lower())
+
+
+def sort_key(record):
+    """The canonical result order: newest first, then acceptance order."""
+    return (-record["ts"], record["id"])
 
 
 def _structure(records, postings):
-    tokens = [_tokens(record["message"]) for record in records]
     ranks = [tier_rank(record["tier"]) for record in records]
     by_tier = {rank: [] for rank in range(len(TIERS))}
-    for record, rank in zip(records, ranks):
-        by_tier[rank].append(record["id"])
+    for position, rank in enumerate(ranks):
+        by_tier[rank].append(position)
+    for term, positions in postings.items():
+        positions.sort(key=lambda position: sort_key(records[position]))
     return {
         "records": list(records),
-        "tokens": tokens,
         "ranks": ranks,
         "by_tier": by_tier,
         "postings": postings,
@@ -54,8 +69,9 @@ def build(records, meter=None):
     postings = {}
     for record in records:
         meter.charge(1)
-        for token in _tokens(record["message"]):
-            postings.setdefault(token, []).append(record["id"])
+        position = record["id"]
+        for word in dict.fromkeys(_tokens(record["message"])):
+            postings.setdefault(word, []).append(position)
     return _structure(records, postings)
 
 
@@ -63,11 +79,12 @@ def serialize(index):
     """Write the index out as bytes."""
     payload = {
         "magic": _MAGIC,
-        "built_at": round(time.time(), 6),
-        "records": index["records"],
-        "postings": {token: sorted(ids) for token, ids in index["postings"].items()},
+        "records": [
+            [record["ts"], record["tier"], record["package"], record["message"]]
+            for record in index["records"]
+        ],
     }
-    return json.dumps(payload, indent=1, sort_keys=True).encode("utf-8")
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
 
 def deserialize(data):
@@ -75,6 +92,8 @@ def deserialize(data):
     payload = json.loads(data.decode("utf-8"))
     if payload.get("magic") != _MAGIC:
         raise ValueError("unknown index payload")
-    records = payload["records"]
-    postings = {token: list(ids) for token, ids in payload["postings"].items()}
-    return _structure(records, postings)
+    records = [
+        {"id": position, "ts": ts, "tier": tier, "package": package, "message": message}
+        for position, (ts, tier, package, message) in enumerate(payload["records"])
+    ]
+    return build(records)

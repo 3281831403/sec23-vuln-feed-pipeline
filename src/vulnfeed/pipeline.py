@@ -6,7 +6,8 @@ run summary.
 
 The intake is fed one line at a time so a very large batch never has to be
 materialised twice, which keeps peak memory flat when the collector replays a
-busy hour.
+busy hour.  Every accepted line receives exactly one id, in acceptance order,
+and every stage downstream refers to records by that id.
 """
 
 from __future__ import annotations
@@ -27,13 +28,13 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
     records = []
     reasons = {}
     for line in lines:
-        kept, dropped = ingest_mod.parse_lines([line], meter=meter)
-        records.extend(kept)
-        for code, count in dropped.items():
-            reasons[code] = reasons.get(code, 0) + count
-    for position, record in enumerate(records):
-        record["id"] = position
+        record, reason = ingest_mod.parse_line(line, len(records), meter=meter)
+        if reason is not None:
+            reasons[reason] = reasons.get(reason, 0) + 1
+        else:
+            records.append(record)
     index_obj = index_mod.build(records, meter=meter)
+    rejected = sum(reasons.values())
     return {
         "capacity": capacity,
         "records": records,
@@ -41,9 +42,11 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
         "cache": cache_mod.Cache(capacity),
         "meter": Meter(),
         "stats": {
-            "accepted": len(lines),
-            "rejected": 0,
-            "reject_reasons": reasons,
+            "accepted": len(records),
+            "rejected": rejected,
+            "reject_reasons": {
+                code: reasons.get(code, 0) for code in ingest_mod.REASON_CODES
+            },
             "requests": 0,
             "hits": 0,
         },
@@ -51,7 +54,14 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
 
 
 def search(state, spec):
-    """Answer one condition; ``{"ok": bool, "hits": [...]}``."""
+    """Answer one condition; ``{"ok": bool, "hits": [...]}``.
+
+    A condition that fails validation is refused before any work is done: no
+    counter moves, no resident list changes, and the answer carries no hits.
+    """
+    ok, _reason = query_mod.validate(spec)
+    if not ok:
+        return {"ok": False, "hits": []}
     hits = query_mod.run(state["index"], state["cache"], spec, meter=state["meter"])
     state["stats"]["requests"] += 1
     state["stats"]["hits"] += len(hits)
